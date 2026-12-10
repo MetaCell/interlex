@@ -64,8 +64,7 @@ import FeatureNotAvailableDialog from "../common/FeatureNotAvailableDialog";
 import { GlobalDataContext } from "../../contexts/DataContext";
 import { EditSessionProvider } from "../../contexts/EditSessionContext";
 import { PageLoadingProvider } from "../../contexts/PageLoadingContext";
-import { getRawData } from "../../api/endpoints";
-import { getVersions } from "../../api/endpoints/apiService";
+import { getRawData, getVersions, isOntologyMember } from "../../api/endpoints/apiService";
 import { useAddToActiveOntology } from "../../hooks/useAddToActiveOntology";
 import { hasForkIn, hasVersionsOutside, resolveTermVersion } from "../../parsers/termVersion";
 import { useTermData } from "../../hooks/useTermData";
@@ -76,12 +75,6 @@ const { gray200, gray600, error700 } = vars;
 // Groups that own a curated ontology (per ONTOLOGY_CATALOG) are first-class sources in their own
 // right, same as base — not a fork of it. Only a group outside this set is actually a fork.
 const CURATED_GROUPS = new Set(["base", ...Object.values(ONTOLOGY_CATALOG).map((entry) => entry.org)]);
-
-// Pull the InterLex id (ilx_/tmp_) out of an arbitrary IRI/string for membership checks.
-const extractIlxId = (value) => {
-  const match = String(value || "").match(/(?:ilx|tmp)_\d+/i);
-  return match ? match[0] : null;
-};
 
 const dataFormats = ['JSON-LD', 'Turtle', 'N3', 'OWL', 'CSV'];
 const formatExtensions = {
@@ -179,13 +172,7 @@ const SingleTermView = () => {
     loading: contextLoading,
   } = useContextTerm(term);
 
-  // Whether the term currently in view is a member of the active ontology.
   const hasActiveOntology = !!activeOntology;
-  const isTermInActiveOntology = useMemo(() => {
-    const termId = extractIlxId(term);
-    const ontologyTerms = activeOntology?.terms || [];
-    return !!termId && ontologyTerms.some((id) => extractIlxId(id) === termId);
-  }, [term, activeOntology]);
 
   // The ontology this term is being read inside: the one the path names
   // (`/{org}/ontology/{slug}/{term}`, written by the grid), or — for a term reached from search —
@@ -227,6 +214,19 @@ const SingleTermView = () => {
     if (contextCell) return contextCell.iri || groupUrl;
     return isCellTerm ? "" : groupUrl;
   }, [searchTerm, actualGroup, contextCell, isCellTerm]);
+
+  // What the active ontology lists this term under: an InterLex record by its id, anything else by
+  // the IRI the context ontology assigns it. Empty until that ontology has loaded, so the term
+  // cannot be added under a slug, which only exists to route.
+  const activeOntologyMemberRef = useMemo(() => {
+    if (isIlxTermSlug(searchTerm)) return searchTerm;
+    return contextCell?.iri || referencedRef?.iri || "";
+  }, [searchTerm, contextCell, referencedRef]);
+
+  const isTermInActiveOntology = useMemo(
+    () => isOntologyMember(activeOntology?.terms, activeOntologyMemberRef),
+    [activeOntology, activeOntologyMemberRef]
+  );
 
   // Whether the InterLex term API can address this term at all. For a cell arriving as an
   // external id (`npokb_991`) that is not a property of the slug but of the data: the id is
@@ -285,15 +285,16 @@ const SingleTermView = () => {
     return requested;
   });
 
-  // Memoize the displayed term label to prevent unnecessary re-renders
+  // Never storedSearchTerm: that is the header search box's text, which outlives the term it was
+  // set for, so a term without a label would be titled after the one read before it.
   const displayedTermLabel = useMemo(() => {
     // The CURIE-ish uppercase fallback only makes sense for a prefix_id slug; a dns/ slug reads
     // best as the host/path it names.
     const slugFallback = isDnsTermSlug(searchTerm)
       ? searchTerm.slice("dns/".length)
       : searchTerm.toUpperCase().replace("_", ":");
-    return termData || resolvedCellLabel || storedSearchTerm || slugFallback;
-  }, [termData, resolvedCellLabel, storedSearchTerm, searchTerm]);
+    return termData || resolvedCellLabel || slugFallback;
+  }, [termData, resolvedCellLabel, searchTerm]);
 
   // Memoize breadcrumb items to prevent unnecessary re-renders
   const breadcrumbItems = useMemo(() => {
@@ -619,10 +620,10 @@ const SingleTermView = () => {
 
   const addToActiveOntology = useAddToActiveOntology();
   const handleAddToActiveOntology = useCallback(async () => {
-    if (await addToActiveOntology(searchTerm)) {
+    if (await addToActiveOntology(activeOntologyMemberRef)) {
       setOntologySnackbar({ severity: 'success', message: `Term added to "${activeOntology.label}".` });
     }
-  }, [addToActiveOntology, searchTerm, activeOntology]);
+  }, [addToActiveOntology, activeOntologyMemberRef, activeOntology]);
 
   const handleAddToAnotherOntology = () => {
     handleOpenFeatureNotAvailableDialog();
@@ -637,8 +638,8 @@ const SingleTermView = () => {
       icon: <CreateNewFolderOutlinedIcon fontSize="small" />,
       label: "Add term to active ontology",
       action: handleAddToActiveOntology,
-      // Can only add when an ontology is active and the term isn't already in it.
-      disabled: !hasActiveOntology || isTermInActiveOntology
+      // Can only add when an ontology is active, the term's IRI is known and it isn't already in it.
+      disabled: !hasActiveOntology || !activeOntologyMemberRef || isTermInActiveOntology
     },
     ...(user ? [{
       icon: <ForkRightOutlinedIcon fontSize="small" />,

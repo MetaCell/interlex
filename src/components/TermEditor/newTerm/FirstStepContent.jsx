@@ -19,6 +19,7 @@ import CloseIcon from "@mui/icons-material/Close";
 import { vars } from "../../../theme/variables";
 import { TYPES, DEFAULT_TYPE } from "../../../constants/types";
 import { useTermSearch } from "../../../hooks/useTermSearch";
+import { primeTermDataCache } from "../../../hooks/useTermData";
 
 const { white, gray300, gray400, gray500, gray600, error500 } = vars;
 
@@ -95,6 +96,7 @@ const FirstStepContent = ({ term, type, existingIds, synonyms, isEditing, handle
     const handleResultSelect = (searchResult) => {
         updateStoredSearchTerm(searchResult?.label);
         const groupName = user?.groupname || 'base';
+        primeTermDataCache(groupName, searchResult?.ilx, searchResult?.label);
         navigate(`/${groupName}/${searchResult?.ilx}/overview`);
         handleDialogClose();
     };

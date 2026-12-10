@@ -97,14 +97,6 @@ const OntologySearch = ({ placeholder, fullWidth = false, disabled, extra, userG
   
   const { activeOntology, setOntologyData, ontologiesRefreshKey } = useContext(GlobalDataContext);
 
-  // Initialize selectedValue from context immediately if available
-  useEffect(() => {
-    if (activeOntology && !selectedValue) {
-      console.log('Pre-initializing selectedValue from context before ontologies load:', activeOntology);
-      setSelectedValue({ ...activeOntology, selected: true });
-    }
-  }, [activeOntology, selectedValue]);
-
   // Fetch ontologies when userGroupname changes
   useEffect(() => {
     const fetchOntologies = async () => {
@@ -133,7 +125,9 @@ const OntologySearch = ({ placeholder, fullWidth = false, disabled, extra, userG
             label: ontology.title || fallbackLabel,
             badge: userGroupname,
             selected: false,
-            id: ontology.id || `ontology-${index}`,
+            // The backend lists no id, and the list is newest first: an index would name a
+            // different ontology as soon as another one is created.
+            id: ontology.uri || `ontology-${index}`,
             description: ontology.uri,
             url: ontology.url
           };
@@ -151,33 +145,23 @@ const OntologySearch = ({ placeholder, fullWidth = false, disabled, extra, userG
     fetchOntologies();
   }, [userGroupname, ontologiesRefreshKey]);
 
-  // Initialize selectedValue from context when ontologies are loaded
+  // Matched on the spec URI: it is what terms are added to, so it is what the box must name.
+  const activeOption = useMemo(
+    () =>
+      activeOntology &&
+      (ontologies.find((ont) => ont.description === activeOntology.description) ?? activeOntology),
+    [activeOntology, ontologies]
+  );
+
+  // A pick in the open list is pending until "Set as active ontology"; still shown once the list
+  // closes, it would read as active while terms keep going to the previous one. As a plain picker
+  // (disableGlobalUpdate) the pick is the value, and the active ontology only its starting point.
   useEffect(() => {
-    console.log('Context initialization check:', { 
-      activeOntology, 
-      ontologiesLength: ontologies.length,
-      ontologies: ontologies.map(o => ({ id: o.id, label: o.label }))
-    });
-    
-    if (activeOntology && ontologies.length > 0) {
-      // Try to find by ID first, then by label as fallback
-      let contextOntology = ontologies.find(ont => ont.id === activeOntology.id);
-      
-      if (!contextOntology && activeOntology.label) {
-        contextOntology = ontologies.find(ont => ont.label === activeOntology.label);
-      }
-      
-      if (contextOntology) {
-        console.log('Initializing selectedValue from context (matched):', contextOntology);
-        setSelectedValue({ ...contextOntology, selected: true });
-      } else {
-        console.log('Context ontology not found in loaded ontologies. Context:', activeOntology);
-        console.log('Available ontologies:', ontologies);
-        // If we still can't find it, keep the context ontology as selected
-        setSelectedValue({ ...activeOntology, selected: true });
-      }
-    }
-  }, [activeOntology, ontologies]);
+    if (openList && !disableGlobalUpdate) return;
+    setSelectedValue((current) =>
+      disableGlobalUpdate && current ? current : activeOption && { ...activeOption, selected: true }
+    );
+  }, [activeOption, openList, disableGlobalUpdate]);
 
   const handleOpenList = useCallback(() => {
     setOpenList(true);

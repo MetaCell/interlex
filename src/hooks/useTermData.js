@@ -21,65 +21,45 @@ export const useTermData = (searchTerm, group) => {
   const [actualGroup, setActualGroup] = useState(group);
   const [isUsingFallback, setIsUsingFallback] = useState(false);
   const [isLoadingTerm, setIsLoadingTerm] = useState(false);
-  const abortControllerRef = useRef(null);
+  // The term whose label this hook currently owes. A label still in flight for a term the user
+  // has already left must not land on the new term's page.
+  const requestedKeyRef = useRef(null);
 
   const fetchTermData = useCallback(async (term, groupName) => {
     if (!term || !groupName) return;
 
-    // Create cache key
     const cacheKey = `${groupName}:${term}`;
+    requestedKeyRef.current = cacheKey;
 
-    // Check cache first
     if (termDataCache.has(cacheKey)) {
       const cachedData = termDataCache.get(cacheKey);
       setTermData(cachedData.label);
       setActualGroup(cachedData.actualGroup);
       setIsUsingFallback(cachedData.actualGroup !== groupName);
+      setIsLoadingTerm(false);
       return;
     }
 
-    // Cache miss: drop the previous term's label right away so the view can
-    // fall back to the already-known search label (storedSearchTerm) instead of
-    // showing the stale title until the new fetch completes.
+    // Drop the previous term's label right away, so the view shows this term's own fallback
+    // rather than the stale title until the fetch completes.
     setTermData(null);
     setIsUsingFallback(false);
-
-    // Cancel previous request if it exists
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-
-    // Create new abort controller for this request
-    abortControllerRef.current = new AbortController();
-
     setIsLoadingTerm(true);
-    try {
-      const result = await getSelectedTermLabel(term, groupName);
-      
-      // Cache the result
-      termDataCache.set(cacheKey, result);
-      
-      setTermData(result.label);
-      setActualGroup(result.actualGroup);
-      setIsUsingFallback(result.actualGroup !== groupName);
-    } catch (error) {
-      if (error.name !== 'AbortError') {
-        console.error('Error fetching term data:', error);
-      }
-    } finally {
-      setIsLoadingTerm(false);
-      abortControllerRef.current = null;
-    }
+
+    const result = await getSelectedTermLabel(term, groupName);
+    termDataCache.set(cacheKey, result);
+    if (requestedKeyRef.current !== cacheKey) return;
+
+    setTermData(result.label);
+    setActualGroup(result.actualGroup);
+    setIsUsingFallback(result.actualGroup !== groupName);
+    setIsLoadingTerm(false);
   }, []);
 
   useEffect(() => {
     fetchTermData(searchTerm, group);
-
-    // Cleanup function to abort request if component unmounts
     return () => {
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-      }
+      requestedKeyRef.current = null;
     };
   }, [searchTerm, group, fetchTermData]);
 

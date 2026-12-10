@@ -4,9 +4,10 @@ import termParser from "../../parsers/termParser";
 import { jsonldToTriplesAndEdges, PART_OF_IRI } from '../../parsers/hierarchies-parser'
 import { buildPredicateGroupsForFocus } from "../../parsers/predicateParser";
 import versionToTerm from "../../parsers/variantParser";
-import { termUriMappingPath } from "../../components/CellCards/config/gridConfig";
+import { isDnsTermSlug, termUriMappingPath } from "../../components/CellCards/config/gridConfig";
 import { resolveDisplayText } from "../../configuration/displayPredicates";
 import { extractIlxId } from "../../configuration/predicateConfig";
+import { contextPrefixes, toIri } from "../../parsers/neurdfParser";
 import { readableErrorMessage } from "../errorMessage";
 
 // Error enriched with the queried URL + the backend's message, so the UI can
@@ -110,16 +111,27 @@ export const getOrganizationsOntologies = (group: string) => {
   return createGetRequest<any, any>(endpoint, "application/json")();
 };
 
-// Pull the InterLex id (ilx_/tmp_) out of an arbitrary IRI/string.
-const extractIlxId = (value: string): string | null => {
-  const match = String(value || "").match(/(?:ilx|tmp)_\d+/i);
-  return match ? match[0] : null;
+// The spec PATCH only accepts an InterLex record under its base IRI on the reference host: any
+// other host, or the owning group in place of `base`, is rejected with a 422. Every other term is
+// a member under the IRI its ontology assigns it (its CURIE expanded through that ontology's
+// @context). A route slug such as `npokb_14` is neither, and must never be turned into one.
+const ontologyMemberIri = (termIdOrIri: string): string | null => {
+  const ilxId = extractIlxId(termIdOrIri);
+  if (ilxId) return `${API_CONFIG.INTERLEX_URL}/base/${ilxId}`;
+  return /^https?:\/\//i.test(termIdOrIri) ? termIdOrIri : null;
+};
+
+// Members are compared in the form they are added under, so an InterLex record matches whichever
+// host or group it was read from, and any other term matches only its own IRI.
+export const isOntologyMember = (memberIris: string[] | undefined, termIdOrIri: string | undefined): boolean => {
+  const memberIri = termIdOrIri ? ontologyMemberIri(termIdOrIri) : null;
+  return !!memberIri && (memberIris || []).includes(memberIri);
 };
 
 /**
- * Fetch an ontology spec (JSON-LD) and return the list of member term ids (ilx_/tmp_).
- * Hits the real backend endpoint - returns [] on any error/404 so callers stay resilient
- * while the backend implementation is completed.
+ * Fetch an ontology spec (JSON-LD) and return its members' IRIs, in the form `isOntologyMember`
+ * compares. Hits the real backend endpoint - returns [] on any error/404 so callers stay
+ * resilient while the backend implementation is completed.
  */
 export const getOntologyTerms = async (ontologyUri: string): Promise<string[]> => {
   if (!ontologyUri) return [];
@@ -148,12 +160,14 @@ export const getOntologyTerms = async (ontologyUri: string): Promise<string[]> =
       .filter((node: any) => node?.["@type"] !== "owl:Ontology")
       .map((node: any) => node?.["@id"]);
 
-    const ids = [...specMembers, ...graphMembers]
-      .map((iri) => extractIlxId(iri))
+    // A member may be written compact (`npokb:14`); only the document's own @context can expand it.
+    const prefixes = contextPrefixes(jsonld?.["@context"]);
+    const memberIris = [...specMembers, ...graphMembers]
+      .filter((id): id is string => typeof id === "string" && id !== "")
+      .map((id) => ontologyMemberIri(toIri(id, prefixes) || id))
       .filter(Boolean) as string[];
 
-    // De-duplicate
-    return Array.from(new Set(ids));
+    return Array.from(new Set(memberIris));
   } catch (error) {
     console.warn("getOntologyTerms failed:", error);
     return [];
@@ -170,13 +184,47 @@ export const changePassword = (group: string, data: { username: string; currentP
   return createPostRequest<any, any>(endpoint, { "Content-Type": "application/x-www-form-urlencoded" })(data);
 };
 
+const TERM_FORMAT_MEDIA_TYPES: Record<string, string> = {
+  jsonld: "application/ld+json",
+  ttl: "text/turtle",
+  n3: "text/n3",
+  owl: "application/rdf+xml",
+  csv: "text/csv",
+};
+
+// InterLex's record of an external term (`dns/{host}/{path}`) lives under a path that is also the
+// app's route for its term page, so neither proxy forwards it: it is requested from the backend
+// directly, which allows any origin (`Access-Control-Allow-Origin: *`) and therefore only requests
+// without credentials.
+const requestTermPath = (group: string, term: string, path: string, mediaType?: string): Promise<any> =>
+  isDnsTermSlug(term)
+    ? createGetRequest<any, any>(`${API_CONFIG.OLYMPIAN_GODS}/${group}/${term}${path}`, mediaType)(
+        undefined,
+        { withCredentials: false }
+      )
+    : createGetRequest<any, any>(`/${group}/${term}${path}`, mediaType)();
+
+// An external term's document is served by content negotiation only: its path is the external
+// IRI's own, so a format extension reads as part of that path and 404s.
+const fetchTermDocument = (group: string, term: string, format: string): Promise<any> => {
+  const negotiated = isDnsTermSlug(term);
+  const path = negotiated ? "" : `.${format}`;
+  const mediaType = negotiated ? TERM_FORMAT_MEDIA_TYPES[format] : "application/json";
+  return fetchOnce(`/${group}/${term}${path} ${mediaType}`, () =>
+    requestTermPath(group, term, path, mediaType)
+  );
+};
+
+// Compacted JSON-LD only wraps its nodes in @graph when there is more than one: a term served
+// alone (an external term InterLex holds nothing but a type for) is the document itself.
+const termNode = (document: any): any => document?.['@graph']?.[0] ?? document;
+
 export const getSelectedTermLabel = async (searchTerm: string, group: string = 'base'): Promise<{ label: string | undefined; actualGroup: string }> => {
   try {
-    const primaryUrl = `/${group}/${searchTerm}.jsonld`;
-    const response = await fetchOnce(primaryUrl, () => createGetRequest<JsonLdResponse, any>(primaryUrl)());
+    const response = await fetchTermDocument(group, searchTerm, BASE_EXTENSION);
 
     return {
-      label: resolveDisplayText(response['@graph']?.[0], 'termTitle'),
+      label: resolveDisplayText(termNode(response), 'termTitle'),
       actualGroup: group
     };
   } catch (err: any) {
@@ -184,10 +232,9 @@ export const getSelectedTermLabel = async (searchTerm: string, group: string = '
     // If the request fails and we're not already trying 'base', try with 'base' as fallback
     if (group !== 'base') {
       try {
-        const fallbackUrl = `/base/${searchTerm}.jsonld`;
-        const fallbackResponse = await fetchOnce(fallbackUrl, () => createGetRequest<JsonLdResponse, any>(fallbackUrl)());
+        const fallbackResponse: JsonLdResponse = await fetchTermDocument('base', searchTerm, BASE_EXTENSION);
         return {
-          label: resolveDisplayText(fallbackResponse['@graph']?.[0], 'termTitle'),
+          label: resolveDisplayText(termNode(fallbackResponse), 'termTitle'),
           actualGroup: 'base'
         };
       } catch (fallbackErr: any) {
@@ -320,28 +367,32 @@ export const createFork = async (
   return { ok: resp.ok, status: resp.status };
 };
 
-// The spec PATCH only accepts a term's base IRI on the reference host: any other host, or the
-// owning group in place of `base`, is rejected with a 422.
-const ontologyMemberIri = (termId: string) =>
-  `${API_CONFIG.INTERLEX_URL}/base/${extractIlxId(termId) ?? termId}`;
-
 export const addEntityToOntology = async ({
   ontologyUri,
-  termId,
+  termIdOrIri,
 }: {
   ontologyUri: string;
-  termId: string;
+  termIdOrIri: string;
 }): Promise<{ success: boolean; status?: number; url?: string; body?: string; error?: string }> => {
   // Same-origin path whatever host the listing gave the spec URI under, so the proxy carries the
   // session to the backend.
   const specUrl = new URL(ontologyUri, API_CONFIG.BASE_URL).pathname;
+
+  const memberIri = ontologyMemberIri(termIdOrIri);
+  if (!memberIri) {
+    return {
+      success: false,
+      url: specUrl,
+      error: `"${termIdOrIri}" is neither an InterLex id nor an IRI, so it cannot be added as an ontology member.`,
+    };
+  }
 
   try {
     const resp = await fetch(specUrl, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify({ add: [ontologyMemberIri(termId)] }),
+      body: JSON.stringify({ add: [memberIri] }),
       redirect: 'manual',
     });
     const ok = resp.ok || resp.status === 0;
@@ -454,17 +505,15 @@ export const retrieveTokenApi = ({ groupname }: { groupname: string }) => {
 export const forgotPassword = createPostRequest<any, ForgotPasswordReguest>(API_CONFIG.REAL_API.USER_RECOVER, { "Content-Type": "application/x-www-form-urlencoded" })
 
 export const getMatchTerms = async (group: string, term: string, filters = {}) => {
-  const primaryUrl = `/${group}/${term}.${BASE_EXTENSION}`;
   try {
-    const response = await fetchOnce(primaryUrl, () => createGetRequest<any, any>(primaryUrl, "application/json")());
+    const response = await fetchTermDocument(group, term, BASE_EXTENSION);
     return termParser(response, term);
   } catch (err: any) {
     console.error(err.message);
     // If the request fails and we're not already trying 'base', try with 'base' as fallback
     if (group !== 'base') {
       try {
-        const fallbackUrl = `/base/${term}.${BASE_EXTENSION}`;
-        const fallbackResponse = await fetchOnce(fallbackUrl, () => createGetRequest<any, any>(fallbackUrl, "application/json")());
+        const fallbackResponse = await fetchTermDocument('base', term, BASE_EXTENSION);
         return termParser(fallbackResponse, term);
       } catch (fallbackErr: any) {
         console.error('Fallback request also failed:', fallbackErr.message);
@@ -476,18 +525,14 @@ export const getMatchTerms = async (group: string, term: string, filters = {}) =
 };
 
 export const getRawData = async (group: string, termID: string, format: string) => {
-  const primaryUrl = `/${group}/${termID}.${format}`;
   try {
-    const response = await fetchOnce(primaryUrl, () => createGetRequest<any, any>(primaryUrl, "application/json")());
-    return response;
+    return await fetchTermDocument(group, termID, format);
   } catch (err: any) {
     console.error(err.message);
     // If the request fails and we're not already trying 'base', try with 'base' as fallback
     if (group !== 'base') {
       try {
-        const fallbackUrl = `/base/${termID}.${format}`;
-        const fallbackResponse = await fetchOnce(fallbackUrl, () => createGetRequest<any, any>(fallbackUrl, "application/json")());
-        return fallbackResponse;
+        return await fetchTermDocument('base', termID, format);
       } catch (fallbackErr: any) {
         console.error('Fallback request also failed:', fallbackErr.message);
         return undefined;
@@ -502,13 +547,13 @@ export const getVariants = async (group: string, term: string) => {
 };
 
 export const getVersions = async (group: string, term: string) => {
-  return createGetRequest<any, any>(`/${group}/${term}/versions`, "application/json")();
+  return requestTermPath(group, term, "/versions", "application/json");
 };
 
 // A single version snapshot of a term, identified by its identity-graph hash.
 // Returns { prefixes, triples: [[subject, predicate, object], ...] }.
 export const getTermVersion = async (group: string, term: string, identityGraph: string) => {
-  return createGetRequest<any, any>(`/${group}/${term}/versions/${identityGraph}`, "application/ld+json")();
+  return requestTermPath(group, term, `/versions/${identityGraph}`, "application/ld+json");
 };
 
 export const getTermDiscussions = async (group: string, variantID: string) => {

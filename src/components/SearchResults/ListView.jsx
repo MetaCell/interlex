@@ -1,5 +1,5 @@
 import PropTypes from "prop-types";
-import { useContext, useMemo, useState } from "react";
+import { useContext, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import CustomButton from '../common/CustomButton';
 import DeleteOutlinedIcon from '@mui/icons-material/DeleteOutlined';
@@ -9,7 +9,7 @@ import FeedbackSnackbar from '../common/FeedbackSnackbar';
 import { GlobalDataContext } from "../../contexts/DataContext";
 import { primeTermDataCache } from "../../hooks/useTermData";
 import { useAddToActiveOntology } from "../../hooks/useAddToActiveOntology";
-import { extractIlxId } from "../../configuration/predicateConfig";
+import { isOntologyMember } from "../../api/endpoints/apiService";
 
 import { vars } from '../../theme/variables';
 const { gray200, gray500, gray700, brand50, brand200, brand600, brand700, error50, error300, error700 } = vars;
@@ -149,11 +149,7 @@ const ListView = ({ searchResults, loading }) => {
     const addToActiveOntology = useAddToActiveOntology();
     const [pendingTermId, setPendingTermId] = useState(null);
 
-    const activeOntologyTermIds = useMemo(
-        () => new Set((activeOntology?.terms || []).map(extractIlxId)),
-        [activeOntology]
-    );
-    const isInActiveOntology = (searchResult) => activeOntologyTermIds.has(extractIlxId(searchResult?.ilx));
+    const isInActiveOntology = (searchResult) => isOntologyMember(activeOntology?.terms, searchResult?.ilx);
 
     const handleAddToActiveOntology = async (searchResult) => {
         if (pendingTermId) return;

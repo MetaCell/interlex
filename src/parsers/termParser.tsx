@@ -4,8 +4,12 @@ import { defaultTermFiltersSections } from "../configuration/filters";
 import { shortenIri } from "../configuration/predicateConfig";
 import { resolveDisplayText } from "../configuration/displayPredicates";
 
+// Term fields hold plain strings: a node reference is kept as its IRI and a typed or
+// language-tagged literal (an external term's `{"@language": "en", "@value": …}`) as its text.
+const plainValue = (value) => value?.["@id"] ?? value?.["@value"] ?? value;
+
 /**
- * Takes in raw term data object from server and formats it into Term object 
+ * Takes in raw term data object from server and formats it into Term object
  * that the client can use. 
  * 
  * @param data - Raw term data object received from server
@@ -48,23 +52,8 @@ export const getTerm = (data) => {
         // Fork jsonld uses full IRIs as keys; normalize to curies before lookup
         const predicate = shortenIri(key) || key;
         if (termPredicates[predicate]) {
-            let value = matchedObject[key];
-            let dataToStore = value;
-
-            if (value?.["@id"]) {
-                dataToStore = value?.["@id"];
-            }
-
-            if (Array.isArray(value)) {
-                dataToStore = [];
-                value?.forEach((v) => {
-                    if (v?.["@id"]) {
-                        dataToStore = [...dataToStore, v?.["@id"]];
-                    } else {
-                        dataToStore = [...dataToStore, v];
-                    }
-                });
-            }
+            const value = matchedObject[key];
+            const dataToStore = Array.isArray(value) ? value.map(plainValue) : plainValue(value);
 
             if (term[termPredicates[predicate]?.key] === undefined) {
                 term[termPredicates[predicate]?.key] = dataToStore;
